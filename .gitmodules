@@ -1,0 +1,9 @@
+[submodule "herdr-pi-split"]
+	path = herdr-pi-split
+	url = https://github.com/johnlindquist/herdr-pi-split
+[submodule "herdr-pi-lab"]
+	path = herdr-pi-lab
+	url = https://github.com/johnlindquist/herdr-pi-lab
+[submodule "herdr-pi-role"]
+	path = herdr-pi-role
+	url = https://github.com/johnlindquist/herdr-pi-role

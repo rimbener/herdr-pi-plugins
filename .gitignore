@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+__pycache__/
+herdr-pi-widget/mod/*.d.ts
+herdr-pi-widget/mod/jsconfig.json

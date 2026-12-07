@@ -1,0 +1,331 @@
+// Core of /widget. Plain code. The model never fetches: it only reads gathered data.
+import { spawn, execFile } from "node:child_process";
+import { promises as fs, existsSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+export const KIT = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_MODEL = "openrouter/~anthropic/claude-haiku-latest";
+export const DEFAULT_THINKING = "off";
+export const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export const HELP = `/widget: small panels beside Main in Herdr
+
+  /widget                      list saved widgets
+  /widget new <name> <text>    create a widget from a description (asks for what is missing)
+  /widget open <name> [--sample]   show it beside Main, keep it there
+  /widget close <name>         remove the panel
+  /widget refresh <name> [--sample]  gather and judge once, now (no panel needed)
+  /widget sample <name>        gather live data and save it as widgets/<name>/sample.json
+  /widget --help               this guide
+
+Files, per widget, in widgets/<name>/:
+  widget.json       settings: source, model, thinking, actions, refresh
+  instructions.md   what the model judges and writes (edit it freely)
+  sample.json       saved data, used by --sample (same data every time)
+  state.json        last judged result (written by refresh)
+
+How it works:
+  1. Code gathers data: a shell command, a script, or an MCP call ("mcp: <cmd> | <tool> | <json args>").
+  2. Model reads that data + instructions.md, writes items (JSON). It fetches nothing.
+  3. The panel shows the items. Nothing is applied on its own.
+
+Keys in the panel (also shown under the list):
+  up/down      select item          r   refresh now (from sample if opened with --sample)
+  m / enter    send the item's message to Main       (kind "message")
+  w            write the item's proposed file change (kind "write")
+  o            open the item's url or file           (kind "open")
+  Click an item to select it. Click an action button to run it.
+  A message to Main starts a turn in Main. Only your click or key does that.
+
+/widget never adds a turn to Main: it is a pi extension command, not a prompt.
+Needs: Herdr app (herdr-app, hc on PATH) and pi on PATH. The panel mod links itself when pi starts.`;
+
+export const ACTION_KINDS = {
+  message: { key: "m", label: "Send to Main", note: "item.message is typed into Main" },
+  write: { key: "w", label: "Apply change", note: "item.file + item.content replace that file" },
+  open: { key: "o", label: "Open", note: "item.url (or item.file) is opened" },
+};
+
+// ---------- paths / files ----------
+export const widgetsDir = (root) => path.join(root, "widgets");
+export const dirOf = (root, name) => path.join(widgetsDir(root), name);
+export function checkName(name) {
+  if (!name || !/^[a-z0-9][a-z0-9_-]{0,40}$/i.test(name)) throw new Error(`Bad widget name "${name ?? ""}". Use letters, digits, - or _.`);
+  return name;
+}
+const readJson = async (p) => JSON.parse(await fs.readFile(p, "utf8"));
+const writeJson = (p, v) => fs.writeFile(p, JSON.stringify(v, null, 2) + "\n");
+
+export async function loadSpec(root, name) {
+  checkName(name);
+  const p = path.join(dirOf(root, name), "widget.json");
+  if (!existsSync(p)) throw new Error(`No widget "${name}". Run /widget to list, /widget new ${name} <description> to create.`);
+  return readJson(p);
+}
+
+export async function listWidgets(root) {
+  const d = widgetsDir(root);
+  if (!existsSync(d)) return [];
+  const out = [];
+  for (const e of await fs.readdir(d, { withFileTypes: true })) {
+    if (!e.isDirectory() || !existsSync(path.join(d, e.name, "widget.json"))) continue;
+    const spec = await readJson(path.join(d, e.name, "widget.json"));
+    const pane = await readPane(root, e.name);
+    out.push({ name: e.name, description: spec.description ?? "", open: !!pane, sample: existsSync(path.join(d, e.name, "sample.json")), refresh: spec.refresh_seconds, model: spec.model });
+  }
+  return out;
+}
+export function formatList(list) {
+  if (!list.length) return "No widgets yet. Create one: /widget new <name> <description>\n/widget --help for the guide.";
+  return list.map((w) => `${w.open ? "●" : "○"} ${w.name}  ${w.description.slice(0, 70)}  [${w.model}, every ${w.refresh}s${w.sample ? ", sample saved" : ""}]`).join("\n") + "\n● = open. /widget --help for the guide.";
+}
+
+// ---------- process helpers ----------
+export function run(cmd, args, { cwd, input, timeout = 120000, env } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, env: env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "", done = false;
+    const t = setTimeout(() => { if (!done) { child.kill("SIGKILL"); stderr += `\ntimeout after ${timeout}ms`; } }, timeout);
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (e) => { done = true; clearTimeout(t); resolve({ code: -1, stdout, stderr: String(e.message) }); });
+    child.on("close", (code) => { done = true; clearTimeout(t); resolve({ code: code ?? -1, stdout, stderr }); });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input ?? "");
+  });
+}
+
+// ---------- 1. gather (plain code, no model) ----------
+export async function gather(root, spec) {
+  const src = spec.source;
+  if (!src) throw new Error("widget.json has no source");
+  if (src.kind === "mcp") return mcpCall(root, src);
+  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000 });
+  if (r.code !== 0) throw new Error(`source command failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
+  return r.stdout;
+}
+
+// Minimal MCP stdio client: initialize, tools/call, exit.
+function mcpCall(root, { command, args = [], tool, arguments: toolArgs = {} }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+    let buf = "", id = 0, err = "";
+    const pending = new Map();
+    const timer = setTimeout(() => fail(new Error("MCP call timed out after 60s")), 60000);
+    const fail = (e) => { clearTimeout(timer); child.kill(); reject(e); };
+    const send = (method, params, notify) => new Promise((res, rej) => {
+      const msg = { jsonrpc: "2.0", method, params };
+      if (!notify) { msg.id = ++id; pending.set(msg.id, { res, rej }); }
+      child.stdin.write(JSON.stringify(msg) + "\n");
+      if (notify) res();
+    });
+    child.stderr.on("data", (d) => (err += d));
+    child.on("error", (e) => fail(new Error(`cannot start MCP server "${command}": ${e.message}`)));
+    child.on("close", () => { for (const p of pending.values()) p.rej(new Error(`MCP server exited. ${err.trim().slice(0, 300)}`)); });
+    child.stdout.on("data", (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        const p = pending.get(m.id);
+        if (p) { pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
+      }
+    });
+    (async () => {
+      await send("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "widget", version: "1" } });
+      await send("notifications/initialized", {}, true);
+      const r = await send("tools/call", { name: tool, arguments: toolArgs });
+      clearTimeout(timer); child.kill();
+      if (r.isError) throw new Error("MCP tool returned an error: " + JSON.stringify(r.content).slice(0, 300));
+      resolve((r.content ?? []).map((c) => c.text ?? JSON.stringify(c)).join("\n"));
+    })().catch(fail);
+  });
+}
+
+// Parse "mcp: <command and args> | <tool> | <json args>" or a plain shell command.
+export function parseSource(text) {
+  const t = text.trim();
+  const m = /^mcp:\s*(.+)$/i.exec(t);
+  if (!m) return { kind: "command", command: t };
+  const [cmdline, tool, json] = m[1].split("|").map((s) => s.trim());
+  if (!cmdline || !tool) throw new Error('MCP source format: mcp: <command args> | <tool> | <json args>');
+  const [command, ...args] = cmdline.split(/\s+/);
+  return { kind: "mcp", command, args, tool, arguments: json ? JSON.parse(json) : {} };
+}
+export const sourceText = (s) => (s?.kind === "mcp" ? `mcp: ${[s.command, ...s.args].join(" ")} | ${s.tool} | ${JSON.stringify(s.arguments)}` : s?.command ?? "");
+
+// ---------- 2. judge (model reads data, writes items) ----------
+const CONTRACT = `
+OUTPUT CONTRACT (fixed by the program, not editable):
+Reply with ONE JSON object and nothing else: {"items":[{"id":"short-unique","title":"one line","detail":"1-2 lines","tag":"optional short label","message":"optional text for Main","file":"optional path","content":"optional full new file text","url":"optional url or path"}]}
+Use only what is in the data. Never invent facts. Use "message" only if an action sends to Main, "file"+"content" only if an action writes a file, "url" only if an action opens something.
+Nothing you write is applied automatically; the person decides per item. If nothing qualifies, return {"items":[]}.`;
+
+export async function judge(root, name, spec, data) {
+  const dir = dirOf(root, name);
+  const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8");
+  const tmp = path.join(os.tmpdir(), `widget-${name}-${process.pid}.txt`);
+  await fs.writeFile(tmp, data.length > 120000 ? data.slice(0, 120000) + "\n[truncated]" : data);
+  const kinds = (spec.actions ?? []).map((a) => `${a.id}: ${ACTION_KINDS[a.kind]?.note ?? a.kind}`).join("; ");
+  const args = ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp",
+    "--model", spec.model ?? DEFAULT_MODEL, "--thinking", spec.thinking ?? DEFAULT_THINKING,
+    "--system-prompt", instr + `\n\nActions available to the person: ${kinds || "none"}.\n` + CONTRACT,
+    `@${tmp}`, "Judge the attached data as the instructions say. Reply with the JSON object only."];
+  const r = await run("pi", args, { cwd: root, timeout: 180000 });
+  await fs.rm(tmp, { force: true });
+  if (r.code !== 0) throw new Error(`pi failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
+  return parseItems(r.stdout);
+}
+
+export function parseItems(text) {
+  const s = text.indexOf("{"), e = text.lastIndexOf("}");
+  if (s < 0 || e < s) throw new Error("model reply has no JSON: " + text.trim().slice(0, 200));
+  const obj = JSON.parse(text.slice(s, e + 1));
+  if (!Array.isArray(obj.items)) throw new Error('model JSON has no "items" array');
+  return obj.items.filter((i) => i && i.title).map((i, n) => ({ ...i, id: String(i.id ?? n) }));
+}
+
+// ---------- refresh = gather + judge, writes state.json ----------
+export async function refresh(root, name, { sample = false } = {}) {
+  const spec = await loadSpec(root, name);
+  const dir = dirOf(root, name);
+  const state = { at: new Date().toISOString(), mode: sample ? "sample" : "live", status: "ok", items: [], error: null };
+  try {
+    let data;
+    if (sample) {
+      const p = path.join(dir, "sample.json");
+      if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
+      data = await fs.readFile(p, "utf8");
+    } else data = await gather(root, spec);
+    state.items = await judge(root, name, spec, data);
+  } catch (e) { state.status = "error"; state.error = String(e.message ?? e); }
+  await writeJson(path.join(dir, "state.json"), state);
+  return state;
+}
+
+export async function saveSample(root, name) {
+  const spec = await loadSpec(root, name);
+  const data = await gather(root, spec);
+  await fs.writeFile(path.join(dirOf(root, name), "sample.json"), data);
+  return data.length;
+}
+
+// ---------- create ----------
+export const QUESTIONS = [
+  { key: "source", q: 'Where does the data come from? (shell command, script, or "mcp: <cmd args> | <tool> | <json args>")' },
+  { key: "judge", q: "What should the model judge about the data?" },
+  { key: "model", q: "Which model? (small and fast by default)" },
+  { key: "thinking", q: `Thinking level? (${THINKING.join(", ")})` },
+  { key: "actions", q: "What can you do with each item? (comma list: message, write, open)" },
+  { key: "refresh", q: "How often to refresh, in seconds? (0 = only when you press r)" },
+];
+
+// Model reads the description only: extracts what it says, suggests the rest.
+export async function draft(root, name, description) {
+  const sys = `You help configure a small dashboard widget. Read the person's description. Reply with ONE JSON object only:
+{"source":{"given":bool,"value":"shell command or 'mcp: cmd args | tool | {json}'"},"judge":{"given":bool,"value":"what to judge"},"actions":{"given":bool,"value":"comma list from: message, write, open"},"refresh":{"given":bool,"value":"seconds as a number string"}}
+given=true only if the description states it. If not stated, given=false and value is your best suggestion. Prefer simple shell commands (git, gh, ls, cat) as the source.`;
+  const r = await run("pi", ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp",
+    "--model", DEFAULT_MODEL, "--thinking", "off", "--system-prompt", sys, `Widget name: ${name}\nDescription: ${description}`], { cwd: root, timeout: 90000 });
+  const fallback = { source: { given: false, value: "git log --oneline -n 20" }, judge: { given: false, value: description }, actions: { given: false, value: "message, open" }, refresh: { given: false, value: "300" } };
+  if (r.code !== 0) return { d: fallback, note: `Suggestions are generic: model call failed (${(r.stderr || r.stdout).trim().slice(0, 120)})` };
+  try {
+    const s = r.stdout.indexOf("{"), e = r.stdout.lastIndexOf("}");
+    return { d: { ...fallback, ...JSON.parse(r.stdout.slice(s, e + 1)) } };
+  } catch { return { d: fallback, note: "Suggestions are generic: model reply was not JSON" }; }
+}
+
+// ask(question, suggestion, given) -> string. If given, the description already said it: skip asking.
+export async function createWidget(root, name, description, ask, say = () => {}) {
+  checkName(name);
+  const dir = dirOf(root, name);
+  if (existsSync(path.join(dir, "widget.json"))) throw new Error(`Widget "${name}" exists: ${dir}`);
+  const { d, note } = await draft(root, name, description);
+  if (note) say(note);
+  const ans = {};
+  for (const { key, q } of QUESTIONS) {
+    const g = d[key];
+    if (g?.given && g.value) { ans[key] = String(g.value); say(`${key}: ${g.value}  (from your description)`); continue; }
+    const sug = key === "model" ? DEFAULT_MODEL : key === "thinking" ? DEFAULT_THINKING : String(g?.value ?? "");
+    const a = await ask(q, sug);
+    if (a === undefined) throw new Error("cancelled, nothing saved");
+    ans[key] = a.trim() || sug;
+  }
+  if (!THINKING.includes(ans.thinking)) throw new Error(`thinking must be one of: ${THINKING.join(", ")}`);
+  const kinds = ans.actions.split(/[ ,]+/).filter(Boolean);
+  for (const k of kinds) if (!ACTION_KINDS[k]) throw new Error(`unknown action "${k}". Use: ${Object.keys(ACTION_KINDS).join(", ")}`);
+  const refreshSeconds = Number(ans.refresh);
+  if (!Number.isFinite(refreshSeconds) || refreshSeconds < 0) throw new Error("refresh must be a number of seconds");
+  const spec = {
+    name, description, source: parseSource(ans.source), model: ans.model, thinking: ans.thinking,
+    actions: kinds.map((k) => ({ id: k, kind: k, key: ACTION_KINDS[k].key, label: ACTION_KINDS[k].label })),
+    refresh_seconds: refreshSeconds,
+  };
+  await fs.mkdir(dir, { recursive: true });
+  await writeJson(path.join(dir, "widget.json"), spec);
+  await fs.writeFile(path.join(dir, "instructions.md"),
+    `# ${name}\n\nYou read data that code gathered. You fetch nothing.\n\n## Task\n${ans.judge}\n\n## Rules\n- Use only the data. Do not invent facts.\n- One item per thing worth the person's attention. Short titles.\n- Fill "message" / "file"+"content" / "url" only when an action needs it.\n`);
+  return { dir, spec };
+}
+
+// ---------- herdr: panes ----------
+const panePath = (root, name) => path.join(dirOf(root, name), ".pane.json");
+async function readPane(root, name) { try { return await readJson(panePath(root, name)); } catch { return null; } }
+
+async function herdrLs() {
+  const r = await run("herdr-app", ["ls"]);
+  if (r.code !== 0) throw new Error(`herdr-app ls failed. Is the Herdr app open? ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+  return JSON.parse(r.stdout);
+}
+const allTerminals = (ls) => ls.spaces.flatMap((s) => s.tabs.flatMap((t) => t.terminals.map((x) => ({ ...x, tab: t.id, space: s.id }))));
+
+export function requireHerdr(env = process.env) {
+  if (!env.HC_TERMINAL_ID) throw new Error("Not inside a Herdr app pane (HC_TERMINAL_ID is not set). Start pi in a Herdr pane. /widget --help works anywhere.");
+  return env.HC_TERMINAL_ID;
+}
+
+export async function openWidget(root, name, { sample = false } = {}) {
+  await loadSpec(root, name);
+  const main = requireHerdr();
+  const ls = await herdrLs();
+  const terms = allTerminals(ls);
+  const mine = terms.find((x) => x.terminal === main);
+  if (!mine) throw new Error(`Main terminal ${main} not found in the Herdr window.`);
+  const prev = await readPane(root, name);
+  if (prev) {
+    const f = await run("herdr-app", ["do", "pane.focus", JSON.stringify({ pane: prev.pane })]);
+    if (f.code === 0 && !/error/i.test(f.stdout)) return { pane: prev.pane, reused: true };
+    await fs.rm(panePath(root, name), { force: true });
+  }
+  const props = { name, root, kit: KIT, main, mode: sample ? "sample" : "live" };
+  const r = await run("herdr-app", ["do", "pane.split", JSON.stringify({ direction: "right", pane: mine.pane, mod: "widget", props })]);
+  let out; try { out = JSON.parse(r.stdout); } catch { out = {}; }
+  if (r.code !== 0 || out.error || !out.pane) throw new Error(`pane.split failed: ${(out.error || r.stderr || r.stdout).toString().trim().slice(0, 300)}. Is the widget mod linked? Run: node widget-kit/widget.mjs install`);
+  await writeJson(panePath(root, name), { pane: out.pane, main, at: new Date().toISOString() });
+  return { pane: out.pane, reused: false };
+}
+
+export async function closeWidget(root, name) {
+  await loadSpec(root, name);
+  const prev = await readPane(root, name);
+  if (!prev) throw new Error(`Widget "${name}" is not open (no pane saved).`);
+  const r = await run("herdr-app", ["do", "pane.close", JSON.stringify({ pane: prev.pane })]);
+  await fs.rm(panePath(root, name), { force: true });
+  if (r.code !== 0) throw new Error(`pane.close failed (pane may be gone already): ${(r.stdout || r.stderr).trim().slice(0, 200)}`);
+  return prev.pane;
+}
+
+// ---------- install: link the mod into the Herdr app ----------
+export async function installMod() {
+  const home = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
+  const dest = path.join(home, "mods", "widget");
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  const src = path.join(KIT, "mod");
+  try { const cur = await fs.readlink(dest); if (cur === src) return { dest, already: true }; await fs.rm(dest); } catch (e) { if (e.code !== "ENOENT" && e.code !== "EINVAL") throw e; if (e.code === "EINVAL") throw new Error(`${dest} exists and is not a link. Move it first.`); }
+  await fs.symlink(src, dest);
+  return { dest, already: false };
+}

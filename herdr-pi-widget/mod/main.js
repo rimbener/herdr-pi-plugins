@@ -1,0 +1,126 @@
+// Widget panel. Shows widgets/<name>/state.json. Applies nothing unless you click or press a key.
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, hc, theme, props, readTextFile, writeTextFile, nextCommand, checking } from "herdr";
+
+const join = (...p) => p.join("/").replace(/\/+/g, "/");
+
+export default class Widget extends View {
+  init(_p, cx) {
+    this.p = { name: "(check)", mode: "live", ...(props() ?? {}) };
+    this.dir = join(this.p.root, "widgets", this.p.name);
+    this.handle = cx.focus_handle();
+    this.state = null; this.spec = null; this.sel = 0; this.msg = ""; this.busy = false;
+    if (checking() || !this.p.root) return;
+    cx.spawn(async (cx) => {
+      this.spec = JSON.parse((await readTextFile(join(this.dir, "widget.json"))) ?? "{}");
+      await this.load(cx);
+      if (!this.state) this.refresh(cx);
+      const every = (this.spec.refresh_seconds ?? 0) * 1000;
+      if (every > 0) cx.timer.every(every, (cx) => this.refresh(cx));
+      cx.timer.every(3000, (cx) => this.load(cx)); // pick up state.json written by /widget refresh
+      for (;;) { const c = await nextCommand(); if (c === "focus") this.handle.focus(); cx.notify(); }
+    });
+  }
+
+  async load(cx) {
+    const t = await readTextFile(join(this.dir, "state.json"));
+    if (t == null) return;
+    if (t === this.raw) return;
+    this.raw = t;
+    try { this.state = JSON.parse(t); } catch { return; }
+    this.sel = Math.min(this.sel, Math.max(0, (this.state.items?.length ?? 1) - 1));
+    cx.notify();
+  }
+
+  refresh(cx) {
+    if (this.busy) return;
+    this.busy = true; this.msg = ""; cx.notify();
+    cx.spawn(async (cx) => {
+      const args = [join(this.p.kit, "widget.mjs"), "refresh", this.p.name];
+      if (this.p.mode === "sample") args.push("--sample");
+      try { await exec("node", args, { cwd: this.p.root, timeout: 240000 }); }
+      catch (e) { this.msg = "refresh failed: " + e; }
+      this.busy = false;
+      await this.load(cx);
+      cx.notify();
+    });
+  }
+
+  items() { return this.state?.items ?? []; }
+  actions() { return this.spec?.actions ?? []; }
+
+  // Only called from a click or key press.
+  act(action, cx) {
+    const item = this.items()[this.sel];
+    if (!item) return;
+    cx.spawn(async (cx) => {
+      try {
+        if (action.kind === "message") {
+          if (!item.message) throw new Error("this item has no message");
+          await hc(["send", this.p.main, item.message]);
+          this.msg = `Sent to Main: ${item.message.slice(0, 60)}`;
+        } else if (action.kind === "write") {
+          if (!item.file || item.content == null) throw new Error("this item has no file change");
+          const full = item.file.startsWith("/") ? item.file : join(this.p.root, item.file);
+          if (!full.startsWith(this.p.root + "/") || full.includes("..")) throw new Error("file is outside the project");
+          const cur = await readTextFile(full);
+          await writeTextFile(full, item.content, cur);
+          this.msg = `Wrote ${item.file}`;
+        } else if (action.kind === "open") {
+          const target = item.url ?? item.file;
+          if (!target) throw new Error("this item has nothing to open");
+          await exec("open", [target.startsWith("http") || target.startsWith("/") ? target : join(this.p.root, target)]);
+          this.msg = `Opened ${target}`;
+        }
+      } catch (e) { this.msg = `${action.label} failed: ${e.message ?? e}`; }
+      cx.notify();
+    });
+  }
+
+  onKey(e, cx) {
+    const n = this.items().length;
+    if (e.key === "down" || e.key === "j") this.sel = Math.min(n - 1, this.sel + 1);
+    else if (e.key === "up" || e.key === "k") this.sel = Math.max(0, this.sel - 1);
+    else if (e.key === "r") return this.refresh(cx);
+    else {
+      const a = this.actions().find((a) => a.key === e.key) ?? (e.key === "enter" ? this.actions()[0] : null);
+      if (a) this.act(a, cx);
+      else return;
+    }
+    cx.stop_propagation(); cx.notify();
+  }
+
+  render(cx) {
+    const t = theme(), items = this.items(), s = this.state;
+    const age = s ? new Date(s.at).toLocaleTimeString() : "never";
+    const keyLegend = (a) => h_flex().gap(4).child(div().px(5).rounded(4).bg(t.raised).child(a.key)).child(div().text_color(t.muted).child(a.label));
+    const button = (a) => div().id(`act-${a.id}`).px(8).py(3).rounded(5).bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+      .on_click((_e, cx) => this.act(a, cx)).child(`${a.label} (${a.key})`);
+    return v_flex().id("widget").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
+      .track_focus(this.handle).on_key_down((e, cx) => this.onKey(e, cx))
+      .on_click(() => this.handle.focus())
+      .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().child(this.p.name))
+        .child(div().px(5).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(s?.mode ?? this.p.mode))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(this.busy ? t.working : t.dim).child(this.busy ? "refreshing…" : `${items.length} items · ${age}`)))
+      .child(v_flex().id("widget-list").flex_1().min_h(0).overflow_y_scroll().p(6).gap(2)
+        .when(s?.status === "error", (el) => el.child(div().p(8).text_color(t.blocked).child(s.error)))
+        .when(!s && !this.busy, (el) => el.child(div().p(8).text_color(t.dim).child("No data yet. Press r.")))
+        .when(s?.status === "ok" && !items.length, (el) => el.child(div().p(8).text_color(t.dim).child("Nothing to show.")))
+        .children(items.map((it, i) => v_flex().id(`it-${i}`).px(8).py(5).gap(1).rounded(6).cursor_pointer()
+          .when(i === this.sel, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
+          .on_click((_e, cx) => { this.sel = i; this.handle.focus(); cx.notify(); })
+          .child(h_flex().gap(6).items_center()
+            .when(!!it.tag, (el) => el.child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(it.tag)))
+            .child(div().flex_1().min_w(0).truncate().font_medium().child(it.title)))
+          .when(!!it.detail, (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))))))
+      .child(v_flex().flex_none().gap(6).p(10).border_t(1).border_color(t.border)
+        .child(h_flex().gap(6).children(this.actions().map(button)).child(div().id("act-refresh").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.refresh(cx)).child("Refresh (r)")))
+        .child(h_flex().gap(12).text_size(11).child(div().text_color(t.dim).child("↑↓ select"))
+          .children(this.actions().map(keyLegend))
+          .child(keyLegend({ key: "r", label: this.p.mode === "sample" ? "refresh (from sample)" : "refresh" })))
+        .when(!!this.msg, (el) => el.child(div().text_size(11).text_color(t.accent).child(this.msg))));
+  }
+}
