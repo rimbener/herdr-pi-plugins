@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import * as L from "./lib.mjs";
 
 export async function dispatch(argv, { root, ask, say }) {
-  const args = argv.filter((a) => a !== "--sample");
+  const mainArg = argv.find((a) => a.startsWith("--main="))?.slice(7);
+  const args = argv.filter((a) => a !== "--sample" && !a.startsWith("--main="));
   const sample = argv.includes("--sample");
   const [cmd, name, ...rest] = args;
   if (!cmd) return say(L.formatList(await L.listWidgets(root)));
@@ -30,12 +31,12 @@ export async function dispatch(argv, { root, ask, say }) {
     }
     case "refresh": {
       if (!name) throw new Error("Usage: /widget refresh <name> [--sample]");
-      const s = await L.refresh(root, name, { sample });
+      const s = await L.refresh(root, name, { sample, main: mainArg });
       return say(s.status === "ok" ? `${name}: ${s.items.length} items (${s.mode}), written to widgets/${name}/state.json` : `${name}: error: ${s.error}`);
     }
     case "sample": {
       if (!name) throw new Error("Usage: /widget sample <name>");
-      return say(`Saved ${await L.saveSample(root, name)} bytes to widgets/${name}/sample.json`);
+      return say(`Saved ${await L.saveSample(root, name, mainArg)} bytes to widgets/${name}/sample.json`);
     }
     case "install": {
       const r = await L.installMod();

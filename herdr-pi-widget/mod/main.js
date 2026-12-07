@@ -39,6 +39,7 @@ export default class Widget extends View {
     cx.spawn(async (cx) => {
       const args = [join(this.p.kit, "widget.mjs"), "refresh", this.p.name];
       if (this.p.mode === "sample") args.push("--sample");
+      if (this.p.main) args.push(`--main=${this.p.main}`);
       try { await exec("node", args, { cwd: this.p.root, timeout: 240000 }); }
       catch (e) { this.msg = "refresh failed: " + e; }
       this.busy = false;

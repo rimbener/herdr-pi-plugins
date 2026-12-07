@@ -20,6 +20,8 @@ export const HELP = `/widget: small panels beside Main in Herdr
   /widget sample <name>        gather live data and save it as widgets/<name>/sample.json
   /widget --help               this guide
 
+Gather scripts get env WIDGET_MAIN (the Main terminal, e.g. t4r) and WIDGET_ROOT. Use WIDGET_MAIN to show only Main's data.
+
 Files, per widget, in widgets/<name>/:
   widget.json       settings: source, model, thinking, actions, refresh
   instructions.md   what the model judges and writes (edit it freely)
@@ -98,11 +100,12 @@ export function run(cmd, args, { cwd, input, timeout = 120000, env } = {}) {
 }
 
 // ---------- 1. gather (plain code, no model) ----------
-export async function gather(root, spec) {
+export async function gather(root, spec, main = process.env.HC_TERMINAL_ID) {
   const src = spec.source;
   if (!src) throw new Error("widget.json has no source");
   if (src.kind === "mcp") return mcpCall(root, src);
-  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000 });
+  const env = { ...process.env, WIDGET_ROOT: root, ...(main ? { WIDGET_MAIN: main } : {}) };
+  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env });
   if (r.code !== 0) throw new Error(`source command failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
   return r.stdout;
 }
@@ -190,7 +193,7 @@ export function parseItems(text) {
 }
 
 // ---------- refresh = gather + judge, writes state.json ----------
-export async function refresh(root, name, { sample = false } = {}) {
+export async function refresh(root, name, { sample = false, main } = {}) {
   const spec = await loadSpec(root, name);
   const dir = dirOf(root, name);
   const state = { at: new Date().toISOString(), mode: sample ? "sample" : "live", status: "ok", items: [], error: null };
@@ -200,16 +203,16 @@ export async function refresh(root, name, { sample = false } = {}) {
       const p = path.join(dir, "sample.json");
       if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
       data = await fs.readFile(p, "utf8");
-    } else data = await gather(root, spec);
+    } else data = await gather(root, spec, main);
     state.items = await judge(root, name, spec, data);
   } catch (e) { state.status = "error"; state.error = String(e.message ?? e); }
   await writeJson(path.join(dir, "state.json"), state);
   return state;
 }
 
-export async function saveSample(root, name) {
+export async function saveSample(root, name, main) {
   const spec = await loadSpec(root, name);
-  const data = await gather(root, spec);
+  const data = await gather(root, spec, main);
   await fs.writeFile(path.join(dirOf(root, name), "sample.json"), data);
   return data.length;
 }
