@@ -1,7 +1,7 @@
 // Widget panel. Shows widgets/<name>/state.json. Applies nothing unless you click or press a key.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, hc, theme, props, readTextFile, writeTextFile, nextCommand, checking } from "herdr";
+import { exec, hc, theme, props, readTextFile, writeTextFile, nextCommand, checking, agents } from "herdr";
 
 const join = (...p) => p.join("/").replace(/\/+/g, "/");
 
@@ -15,7 +15,7 @@ export default class Widget extends View {
     cx.spawn(async (cx) => {
       this.spec = JSON.parse((await readTextFile(join(this.dir, "widget.json"))) ?? "{}");
       await this.load(cx);
-      if (!this.state) this.refresh(cx);
+      this.refresh(cx);
       const every = (this.spec.refresh_seconds ?? 0) * 1000;
       if (every > 0) cx.timer.every(every, (cx) => this.refresh(cx));
       cx.timer.every(3000, (cx) => this.load(cx)); // pick up state.json written by /widget refresh
@@ -33,8 +33,22 @@ export default class Widget extends View {
     cx.notify();
   }
 
+  // Main's status or last change moved (new prompt, answer done): refresh soon, at most every 10 s.
+  watchMain(cx) {
+    const a = agents().find((x) => x.address === this.p.main);
+    const key = a ? `${a.status}:${a.since}` : null;
+    if (this.mainKey === undefined) { this.mainKey = key; return; }
+    if (key === this.mainKey) return;
+    this.mainKey = key;
+    if (this.pending) return;
+    this.pending = true;
+    const wait = Math.max(1500, 10000 - (Date.now() - (this.lastRefresh ?? 0)));
+    cx.timer.after(wait, (cx) => { this.pending = false; this.refresh(cx); });
+  }
+
   refresh(cx) {
     if (this.busy) return;
+    this.lastRefresh = Date.now();
     this.busy = true; this.msg = ""; cx.notify();
     cx.spawn(async (cx) => {
       const args = [join(this.p.kit, "widget.mjs"), "refresh", this.p.name];
@@ -93,6 +107,7 @@ export default class Widget extends View {
   }
 
   render(cx) {
+    if (this.spec) this.watchMain(cx);
     const t = theme(), items = this.items(), s = this.state;
     const age = s ? new Date(s.at).toLocaleTimeString() : "never";
     const keyLegend = (a) => h_flex().gap(4).child(div().px(5).rounded(4).bg(t.raised).child(a.key)).child(div().text_color(t.muted).child(a.label));
