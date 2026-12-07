@@ -41,4 +41,5 @@ Type a space after `/widget` for the subcommand menu. Widgets save in `widgets/<
 - **Data:** a shell command, a script, or an MCP call (`mcp: <cmd args> | <tool> | <json args>`). The model fetches nothing.
 - **Judge:** `pi -p` with no tools, no extensions and no session. Default model is small and fast, thinking `off`.
 - **No turn on Main:** `/widget` is an extension command. It runs code and sends no message to the model. Only your click on "Send to Main" types into Main.
+- **Colors:** each item tag gets a color from the Herdr theme: `waiting`/`blocked` red, `working` amber, `done` blue, `ok`/`good`/`low` green, `risky`/`error`/`high` red, `medium`/`warn` yellow, `idle` grey. Override per widget in `widget.json`: `"colors": {"mytag": "ansi5"}` (a theme color name or `#rrggbb`).
 - **Keys:** ↑/↓ select, `m`/Enter send to Main, `w` write the proposed file, `o` open, `r` refresh. They show under the list.

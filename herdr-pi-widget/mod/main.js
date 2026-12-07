@@ -3,6 +3,12 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, hc, theme, props, readTextFile, writeTextFile, nextCommand, checking, agents } from "herdr";
 
+// Tag -> theme color name. widget.json "colors": {"tag": "theme-name or #hex"} overrides.
+const TAG_COLORS = {
+  waiting: "blocked", blocked: "blocked", risky: "ansi1", error: "ansi1", failed: "ansi1", high: "ansi1",
+  working: "working", running: "working", doing: "working", medium: "ansi3", warn: "ansi3",
+  done: "done", ok: "ansi2", good: "ansi2", low: "ansi2", idle: "idle", unknown: "unknown",
+};
 const join = (...p) => p.join("/").replace(/\/+/g, "/");
 
 export default class Widget extends View {
@@ -60,6 +66,14 @@ export default class Widget extends View {
       await this.load(cx);
       cx.notify();
     });
+  }
+
+  tagColor(tag, t) {
+    if (!tag) return t.border;
+    const k = String(tag).toLowerCase();
+    const name = this.spec?.colors?.[tag] ?? this.spec?.colors?.[k] ?? TAG_COLORS[k];
+    if (!name) return t.muted;
+    return name.startsWith("#") ? name : (t[name] ?? t.muted);
   }
 
   items() { return this.state?.items ?? []; }
@@ -125,13 +139,13 @@ export default class Widget extends View {
         .when(s?.status === "error", (el) => el.child(div().p(8).text_color(t.blocked).child(s.error)))
         .when(!s && !this.busy, (el) => el.child(div().p(8).text_color(t.dim).child("No data yet. Press r.")))
         .when(s?.status === "ok" && !items.length, (el) => el.child(div().p(8).text_color(t.dim).child("Nothing to show.")))
-        .children(items.map((it, i) => v_flex().id(`it-${i}`).px(8).py(5).gap(1).rounded(6).cursor_pointer()
+        .children(items.map((it, i) => { const c = this.tagColor(it.tag, t); return v_flex().id(`it-${i}`).px(8).py(5).gap(1).rounded(6).cursor_pointer().border_l(3).border_color(c)
           .when(i === this.sel, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => { this.sel = i; this.handle.focus(); cx.notify(); })
           .child(h_flex().gap(6).items_center()
-            .when(!!it.tag, (el) => el.child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(it.tag)))
+            .when(!!it.tag, (el) => el.child(div().px(5).rounded(3).border_1().border_color(c).text_size(10).text_color(c).font_semibold().child(it.tag)))
             .child(div().flex_1().min_w(0).truncate().font_medium().child(it.title)))
-          .when(!!it.detail, (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))))))
+          .when(!!it.detail, (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))); })))
       .child(v_flex().flex_none().gap(6).p(10).border_t(1).border_color(t.border)
         .child(h_flex().gap(6).children(this.actions().map(button)).child(div().id("act-refresh").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.refresh(cx)).child("Refresh (r)")))
         .child(h_flex().gap(12).text_size(11).child(div().text_color(t.dim).child("↑↓ select"))
