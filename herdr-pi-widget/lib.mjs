@@ -101,12 +101,12 @@ export function run(cmd, args, { cwd, input, timeout = 120000, env } = {}) {
 }
 
 // ---------- 1. gather (plain code, no model) ----------
-export async function gather(root, spec, main = process.env.HC_TERMINAL_ID) {
+export async function gather(root, spec, main = process.env.HC_TERMINAL_ID, input = null) {
   const src = spec.source;
   if (!src) throw new Error("widget.json has no source");
   if (src.kind === "mcp") return mcpCall(root, src);
   const env = { ...process.env, WIDGET_ROOT: root, WIDGET_STATE: path.join(dirOf(root, spec.name), "state.json"), ...(main ? { WIDGET_MAIN: main } : {}) };
-  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env });
+  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env, input });
   if (r.code !== 0) throw new Error(`source command failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
   return r.stdout;
 }
@@ -199,20 +199,25 @@ export function parseItems(text) {
 }
 
 // Tag lowercase, unique ids. widget.json "order" (tags, in sort order) drops unknown tags and sorts;
-// "max_per_tag" caps items per tag, e.g. {"done": 5}.
+// "max_per_tag" caps items per tag, e.g. {"done": 5}. Each item gets "since": when it first had its current tag.
 export function normalize(items, spec = {}) {
   const seen = new Set();
   let out = items.map((i) => {
     let id = i.id, n = 2;
     while (seen.has(id)) id = `${i.id}-${n++}`;
     seen.add(id);
-    return { ...i, id, tag: i.tag ? String(i.tag).trim().toLowerCase() : i.tag };
+    const tag = i.tag ? String(i.tag).trim().toLowerCase() : i.tag;
+    const old = (spec._prev ?? []).find((p) => p.id === id && p.tag === tag);
+    return { ...i, id, tag, since: old?.since ?? i.since ?? new Date().toISOString() };
   });
   const order = spec.order;
   if (Array.isArray(order) && order.length) {
     out = out.filter((i) => order.includes(i.tag));
     out = out.map((i, n) => [i, n]).sort((a, b) => order.indexOf(a[0].tag) - order.indexOf(b[0].tag) || a[1] - b[1]).map((x) => x[0]);
   }
+  // "max_age_hours": {"done": 12} drops items that kept the same tag for longer than that.
+  const age = spec.max_age_hours ?? {}, now = Date.now();
+  out = out.filter((i) => !(age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3));
   const cap = spec.max_per_tag ?? {};
   const count = {};
   return out.filter((i) => (count[i.tag] = (count[i.tag] ?? 0) + 1) <= (cap[i.tag] ?? Infinity));
@@ -238,13 +243,14 @@ export async function refresh(root, name, { sample = false, main } = {}) {
     if (sample) {
       const p = path.join(dir, "sample.json");
       if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
-      data = await fs.readFile(p, "utf8");
+      data = await gather(root, spec, main, await fs.readFile(p, "utf8"));
     } else data = await gather(root, spec, main);
     // instructions, model and tuning are part of the hash: editing them forces a new judgement
     const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8").catch(() => "");
     state.hash = dataHash(data, JSON.stringify([instr, spec.model, spec.thinking, spec.order, spec.max_per_tag, spec.actions]));
-    if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = prev.items ?? []; // nothing changed
-    else state.items = await judge(root, name, spec, data);
+    const sp = { ...spec, _prev: prev?.items ?? [] };
+    if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = normalize(prev.items ?? [], sp); // nothing changed; age rules still apply
+    else state.items = await judge(root, name, sp, data);
   } catch (e) {
     // keep the last good list; show the error next to it
     state.status = "error"; state.error = String(e.message ?? e);

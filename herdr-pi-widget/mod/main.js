@@ -38,7 +38,8 @@ export default class Widget extends View {
     const items = this.state.items ?? [], keys = items.map((i) => this.key(i));
     const i = this.selKey ? keys.indexOf(this.selKey) : -1;
     this.sel = i >= 0 ? i : Math.min(this.sel, Math.max(0, items.length - 1));
-    for (const k of Object.keys(this.ov)) { const j = keys.indexOf(k); if (j < 0 || this.ov[k].tag !== this.tag(items[j])) delete this.ov[k]; }
+    for (const k of Object.keys(this.ov)) { const j = keys.indexOf(k); if (j >= 0 && this.ov[k].tag !== this.tag(items[j])) delete this.ov[k]; } // keep overrides for items missing for a refresh
+    if (Object.keys(this.ov).length > 100) this.ov = {};
     cx.notify();
   }
 
