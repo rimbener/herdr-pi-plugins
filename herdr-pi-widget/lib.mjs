@@ -61,7 +61,12 @@ export function checkName(name) {
   return name;
 }
 const readJson = async (p) => JSON.parse(await fs.readFile(p, "utf8"));
-const writeJson = (p, v) => fs.writeFile(p, JSON.stringify(v, null, 2) + "\n");
+// Atomic: write a temp file, then rename, so a reader never sees half a file.
+const writeJson = async (p, v) => {
+  const tmp = `${p}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(v, null, 2) + "\n");
+  await fs.rename(tmp, p);
+};
 
 export async function loadSpec(root, name) {
   checkName(name);
