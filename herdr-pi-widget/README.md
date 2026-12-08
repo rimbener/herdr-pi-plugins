@@ -50,6 +50,7 @@ Optional keys in `widget.json`:
 
 - `"order": ["waiting","doing","done"]`: sort by tag. Items with other tags are dropped.
 - `"max_per_tag": {"done": 5}`: keep at most N items per tag.
+- `"clear": true`: add a "Clear all (x)" button. It empties the list and hides those items for 24 h (saved in `cleared.json`; delete that file to undo).
 - `"max_age_hours": {"done": 12}`: drop items that kept the same tag for longer than N hours.
 
 The model is skipped when the gathered data did not change since the last refresh (the gather output is hashed). If a refresh fails, the last good list stays and the error shows above it. Gather scripts also get `WIDGET_STATE`, the path of `state.json`, to read the previous items.

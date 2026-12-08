@@ -108,12 +108,12 @@ export function run(cmd, args, { cwd, input, timeout = 120000, env } = {}) {
 }
 
 // ---------- 1. gather (plain code, no model) ----------
-export async function gather(root, spec, main = process.env.HC_TERMINAL_ID, input = null) {
+export async function gather(root, spec, main = process.env.HC_TERMINAL_ID) {
   const src = spec.source;
   if (!src) throw new Error("widget.json has no source");
   if (src.kind === "mcp") return mcpCall(root, src);
   const env = { ...process.env, WIDGET_ROOT: root, WIDGET_STATE: path.join(dirOf(root, spec.name), "state.json"), ...(main ? { WIDGET_MAIN: main } : {}) };
-  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env, input });
+  const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env });
   if (r.code !== 0) throw new Error(`source command failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
   return r.stdout;
 }
@@ -229,7 +229,8 @@ export function normalize(items, spec = {}) {
   const gone = (spec._expired ?? []).filter((g) => g.until > now), norm = (x) => String(x ?? "").trim().toLowerCase();
   out = out.filter((i) => {
     if (age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3) { gone.push({ id: i.id, title: norm(i.title), tag: i.tag, until: now + 48 * 3600e3 }); return false; }
-    return !gone.some((g) => g.tag === i.tag && (g.id === i.id || g.title === norm(i.title)));
+    // cleared.json (the panel's Clear button) hides items under any tag; expiry tombstones only the same tag
+    return !gone.concat((spec._cleared ?? []).filter((g) => g.until > now)).some((g) => (g.anyTag || g.tag === i.tag) && (g.id === i.id || g.title === norm(i.title)));
   });
   if (spec._expired) spec._expired = gone.slice(-50);
   const cap = spec.max_per_tag ?? {};
@@ -257,13 +258,15 @@ export async function refresh(root, name, { sample = false, main } = {}) {
     if (sample) {
       const p = path.join(dir, "sample.json");
       if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
-      data = await gather(root, spec, main, await fs.readFile(p, "utf8"));
+      data = await fs.readFile(p, "utf8");
     } else data = await gather(root, spec, main);
     // instructions, model and tuning are part of the hash: editing them forces a new judgement
     const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8").catch(() => "");
     state.hash = dataHash(data, JSON.stringify([instr, spec.model, spec.thinking, spec.order, spec.max_per_tag, spec.actions]));
     const same = prev?.mode === state.mode;
-    const sp = { ...spec, _prev: same ? prev?.items ?? [] : [], _expired: same ? [...(prev?.expired ?? [])] : [] };
+    let cleared = [];
+    try { cleared = JSON.parse(await fs.readFile(path.join(dir, "cleared.json"), "utf8")); } catch {}
+    const sp = { ...spec, _cleared: cleared, _prev: same ? prev?.items ?? [] : [], _expired: same ? [...(prev?.expired ?? [])] : [] };
     if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = normalize(prev.items ?? [], sp); // nothing changed; age rules still apply
     else state.items = await judge(root, name, sp, data);
     state.expired = sp._expired;

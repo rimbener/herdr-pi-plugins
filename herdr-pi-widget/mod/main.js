@@ -82,6 +82,7 @@ export default class Widget extends View {
       this.busy = false;
       await this.load(cx);
       cx.notify();
+      if (this.clearPending) { this.clearPending = false; await this.clearAll(cx); }
       if (this.again) { this.again = false; this.refresh(cx); }
     });
   }
@@ -102,6 +103,25 @@ export default class Widget extends View {
   toggle(it) { this.ov[this.key(it)] = { tag: this.tag(it), open: !this.isOpen(it) }; }
   actions() { return this.spec?.actions ?? []; }
 
+  // Clear all: hide every current item for 24 h (cleared.json is read by the refresh), empty the list now.
+  async clearAll(cx) {
+    const items = this.items();
+    if (!items.length) { this.msg = "Nothing to clear."; cx.notify(); return; }
+    const norm = (x) => String(x ?? "").trim().toLowerCase(), until = Date.now() + 24 * 3600e3;
+    const cp = join(this.dir, "cleared.json"), sp = join(this.dir, "state.json");
+    try {
+      const curC = await readTextFile(cp);
+      let old = []; try { old = JSON.parse(curC ?? "[]"); } catch {}
+      const next = old.filter((g) => g.until > Date.now()).concat(items.map((i) => ({ id: String(i.id), title: norm(i.title), anyTag: true, until }))).slice(-100);
+      await writeTextFile(cp, JSON.stringify(next, null, 2) + "\n", curC);
+      const curS = await readTextFile(sp);
+      await writeTextFile(sp, JSON.stringify({ ...this.state, items: [] }, null, 2) + "\n", curS);
+      this.msg = `Cleared ${items.length} items (hidden for 24 h).`;
+      if (this.busy) this.clearPending = true; // a refresh is running: clear again when it ends
+    } catch (e) { this.msg = "Clear failed: " + (e.message ?? e); }
+    this.raw = undefined; await this.load(cx); cx.notify();
+  }
+
   // Only called from a click or key press.
   act(action, cx) {
     const item = this.items()[this.sel];
@@ -113,24 +133,12 @@ export default class Widget extends View {
           await hc(["send", this.p.main, item.message]);
           this.msg = `Sent to Main: ${item.message.slice(0, 60)}`;
         } else if (action.kind === "write") {
-          const file = action.file || item.file;
-          const content = action.contentField ? item[action.contentField] : (action.content != null ? action.content : item.content);
-          if (!file || content == null) throw new Error("this item has no file change");
-          const full = file.startsWith("/") ? file : join(this.p.root, file);
+          if (!item.file || item.content == null) throw new Error("this item has no file change");
+          const full = item.file.startsWith("/") ? item.file : join(this.p.root, item.file);
           if (!full.startsWith(this.p.root + "/") || full.includes("..")) throw new Error("file is outside the project");
           const cur = await readTextFile(full);
-          await writeTextFile(full, content, cur);
-          this.msg = `Wrote ${file}`;
-          for (const w of item.extraWrites ?? []) {
-            if (!w.file || w.content == null) continue;
-            const wf = w.file.startsWith("/") ? w.file : join(this.p.root, w.file);
-            if (!wf.startsWith(this.p.root + "/") || wf.includes("..")) throw new Error("file is outside the project");
-            const wc = await readTextFile(wf);
-            await writeTextFile(wf, w.content, wc);
-          }
-          this.refresh(cx);
-          this.lastRefresh = Date.now();
-          return;
+          await writeTextFile(full, item.content, cur);
+          this.msg = `Wrote ${item.file}`;
         } else if (action.kind === "open") {
           const target = item.url ?? item.file;
           if (!target) throw new Error("this item has nothing to open");
@@ -139,6 +147,7 @@ export default class Widget extends View {
         }
       } catch (e) { this.msg = `${action.label} failed: ${e.message ?? e}`; }
       cx.notify();
+      this.refresh(cx);
     });
   }
 
@@ -147,6 +156,7 @@ export default class Widget extends View {
     if (e.key === "down" || e.key === "j") this.sel = Math.min(n - 1, this.sel + 1);
     else if (e.key === "up" || e.key === "k") this.sel = Math.max(0, this.sel - 1);
     else if (e.key === "r") return this.refresh(cx);
+    else if (e.key === "x" && this.spec?.clear) { this.clearAll(cx); cx.stop_propagation(); return; }
     else if (e.key === "space" || e.key === " " || e.key === "e") { const it = this.items()[this.sel]; if (it) this.toggle(it); }
     else {
       const a = this.actions().find((a) => a.key === e.key) ?? (e.key === "enter" ? this.actions()[0] : null);
@@ -185,10 +195,12 @@ export default class Widget extends View {
             .child(div().flex_1().min_w(0).truncate().font_medium().child(it.title)))
           .when(!!it.detail && this.isOpen(it), (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))); })))
       .child(v_flex().flex_none().gap(6).p(10).border_t(1).border_color(t.border)
-        .child(h_flex().gap(6).children(this.actions().map(button)).child(div().id("act-refresh").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.refresh(cx)).child("Refresh (r)")))
+        .child(h_flex().gap(6).children(this.actions().map(button)).when(!!this.spec?.clear, (el) => el.child(div().id("act-clear").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.clearAll(cx)).child("Clear all (x)")))
+          .child(div().id("act-refresh").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.refresh(cx)).child("Refresh (r)")))
         .child(h_flex().gap(12).text_size(11).child(div().text_color(t.dim).child("↑↓ select"))
           .child(keyLegend({ key: "space", label: "expand" }))
           .children(this.actions().map(keyLegend))
+          .when(!!this.spec?.clear, (el) => el.child(keyLegend({ key: "x", label: "clear all" })))
           .child(keyLegend({ key: "r", label: this.p.mode === "sample" ? "refresh (from sample)" : "refresh" })))
         .when(!!this.msg, (el) => el.child(div().text_size(11).text_color(t.accent).child(this.msg))));
   }
