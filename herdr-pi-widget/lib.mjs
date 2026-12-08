@@ -3,6 +3,7 @@ import { spawn, execFile } from "node:child_process";
 import { promises as fs, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 export const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -64,7 +65,7 @@ export async function loadSpec(root, name) {
   checkName(name);
   const p = path.join(dirOf(root, name), "widget.json");
   if (!existsSync(p)) throw new Error(`No widget "${name}". Run /widget to list, /widget new ${name} <description> to create.`);
-  return readJson(p);
+  return { ...(await readJson(p)), name }; // folder name is the id
 }
 
 export async function listWidgets(root) {
@@ -104,7 +105,7 @@ export async function gather(root, spec, main = process.env.HC_TERMINAL_ID) {
   const src = spec.source;
   if (!src) throw new Error("widget.json has no source");
   if (src.kind === "mcp") return mcpCall(root, src);
-  const env = { ...process.env, WIDGET_ROOT: root, ...(main ? { WIDGET_MAIN: main } : {}) };
+  const env = { ...process.env, WIDGET_ROOT: root, WIDGET_STATE: path.join(dirOf(root, spec.name), "state.json"), ...(main ? { WIDGET_MAIN: main } : {}) };
   const r = await run("/bin/sh", ["-c", src.command], { cwd: root, timeout: 60000, env });
   if (r.code !== 0) throw new Error(`source command failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
   return r.stdout;
@@ -172,16 +173,21 @@ export async function judge(root, name, spec, data) {
   const dir = dirOf(root, name);
   const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8");
   const tmp = path.join(os.tmpdir(), `widget-${name}-${process.pid}.txt`);
-  await fs.writeFile(tmp, data.length > 120000 ? data.slice(0, 120000) + "\n[truncated]" : data);
+  await fs.writeFile(tmp, data.length > 120000 ? data.slice(0, 120000) + "\n[truncated]" : data, { mode: 0o600 });
   const kinds = (spec.actions ?? []).map((a) => `${a.id}: ${ACTION_KINDS[a.kind]?.note ?? a.kind}`).join("; ");
   const args = ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp",
     "--model", spec.model ?? DEFAULT_MODEL, "--thinking", spec.thinking ?? DEFAULT_THINKING,
     "--system-prompt", instr + `\n\nActions available to the person: ${kinds || "none"}.\n` + CONTRACT,
     `@${tmp}`, "Judge the attached data as the instructions say. Reply with the JSON object only."];
-  const r = await run("pi", args, { cwd: root, timeout: 180000 });
-  await fs.rm(tmp, { force: true });
-  if (r.code !== 0) throw new Error(`pi failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
-  return parseItems(r.stdout);
+  try {
+    let lastErr;
+    for (let k = 0; k < 2; k++) { // one retry on a bad reply
+      const r = await run("pi", args, { cwd: root, timeout: 180000 });
+      if (r.code !== 0) throw new Error(`pi failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
+      try { return normalize(parseItems(r.stdout), spec); } catch (e) { lastErr = e; }
+    }
+    throw lastErr;
+  } finally { await fs.rm(tmp, { force: true }); }
 }
 
 export function parseItems(text) {
@@ -192,11 +198,41 @@ export function parseItems(text) {
   return obj.items.filter((i) => i && i.title).map((i, n) => ({ ...i, id: String(i.id ?? n) }));
 }
 
+// Tag lowercase, unique ids. widget.json "order" (tags, in sort order) drops unknown tags and sorts;
+// "max_per_tag" caps items per tag, e.g. {"done": 5}.
+export function normalize(items, spec = {}) {
+  const seen = new Set();
+  let out = items.map((i) => {
+    let id = i.id, n = 2;
+    while (seen.has(id)) id = `${i.id}-${n++}`;
+    seen.add(id);
+    return { ...i, id, tag: i.tag ? String(i.tag).trim().toLowerCase() : i.tag };
+  });
+  const order = spec.order;
+  if (Array.isArray(order) && order.length) {
+    out = out.filter((i) => order.includes(i.tag));
+    out = out.map((i, n) => [i, n]).sort((a, b) => order.indexOf(a[0].tag) - order.indexOf(b[0].tag) || a[1] - b[1]).map((x) => x[0]);
+  }
+  const cap = spec.max_per_tag ?? {};
+  const count = {};
+  return out.filter((i) => (count[i.tag] = (count[i.tag] ?? 0) + 1) <= (cap[i.tag] ?? Infinity));
+}
+
+// Hash of gathered data that ignores volatile fields, to skip the model when nothing changed.
+function dataHash(data) {
+  let t = data;
+  try { const o = JSON.parse(data); delete o.previousItems; delete o.at; t = JSON.stringify(o); } catch {}
+  return crypto.createHash("sha1").update(t).digest("hex");
+}
+
 // ---------- refresh = gather + judge, writes state.json ----------
 export async function refresh(root, name, { sample = false, main } = {}) {
   const spec = await loadSpec(root, name);
   const dir = dirOf(root, name);
-  const state = { at: new Date().toISOString(), mode: sample ? "sample" : "live", status: "ok", items: [], error: null };
+  const file = path.join(dir, "state.json");
+  let prev = null;
+  try { prev = JSON.parse(await fs.readFile(file, "utf8")); } catch {}
+  const state = { at: new Date().toISOString(), mode: sample ? "sample" : "live", status: "ok", items: [], error: null, hash: null };
   try {
     let data;
     if (sample) {
@@ -204,9 +240,15 @@ export async function refresh(root, name, { sample = false, main } = {}) {
       if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
       data = await fs.readFile(p, "utf8");
     } else data = await gather(root, spec, main);
-    state.items = await judge(root, name, spec, data);
-  } catch (e) { state.status = "error"; state.error = String(e.message ?? e); }
-  await writeJson(path.join(dir, "state.json"), state);
+    state.hash = dataHash(data);
+    if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = prev.items ?? []; // nothing changed
+    else state.items = await judge(root, name, spec, data);
+  } catch (e) {
+    // keep the last good list; show the error next to it
+    state.status = "error"; state.error = String(e.message ?? e);
+    if (prev?.mode === state.mode) { state.items = prev.items ?? []; state.hash = prev.hash ?? null; }
+  }
+  await writeJson(file, state);
   return state;
 }
 

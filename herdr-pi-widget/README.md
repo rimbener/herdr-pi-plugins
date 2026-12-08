@@ -43,3 +43,12 @@ Type a space after `/widget` for the subcommand menu. Widgets save in `widgets/<
 - **No turn on Main:** `/widget` is an extension command. It runs code and sends no message to the model. Only your click on "Send to Main" types into Main.
 - **Colors:** each item tag gets a color from the Herdr theme: `waiting`/`blocked` red, `working` amber, `done` blue, `ok`/`good`/`low` green, `risky`/`error`/`high` red, `medium`/`warn` yellow, `idle` grey. Override per widget in `widget.json`: `"colors": {"mytag": "ansi5"}` (a theme color name or `#rrggbb`).
 - **Keys:** ↑/↓ select, `m`/Enter send to Main, `w` write the proposed file, `o` open, `r` refresh. They show under the list.
+
+## Tuning a widget
+
+Optional keys in `widget.json`:
+
+- `"order": ["waiting","doing","done"]`: sort by tag. Items with other tags are dropped.
+- `"max_per_tag": {"done": 5}`: keep at most N items per tag.
+
+The model is skipped when the gathered data did not change since the last refresh (the gather output is hashed). If a refresh fails, the last good list stays and the error shows above it. Gather scripts also get `WIDGET_STATE`, the path of `state.json`, to read the previous items.
