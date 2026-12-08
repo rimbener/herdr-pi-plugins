@@ -221,7 +221,7 @@ export function normalize(items, spec = {}) {
   const age = spec.max_age_hours ?? {}, now = Date.now();
   // expired items are remembered (spec._expired) so the model cannot bring them back under a new id
   // tombstones last 48 h, so a genuinely new task with the same title can return later
-  const gone = (spec._expired ?? []).filter((g) => !g.until || g.until > now), norm = (x) => String(x ?? "").trim().toLowerCase();
+  const gone = (spec._expired ?? []).filter((g) => g.until > now), norm = (x) => String(x ?? "").trim().toLowerCase();
   out = out.filter((i) => {
     if (age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3) { gone.push({ id: i.id, title: norm(i.title), tag: i.tag, until: now + 48 * 3600e3 }); return false; }
     return !gone.some((g) => g.tag === i.tag && (g.id === i.id || g.title === norm(i.title)));
