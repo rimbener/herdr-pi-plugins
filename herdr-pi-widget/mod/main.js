@@ -38,8 +38,18 @@ export default class Widget extends View {
     const items = this.state.items ?? [], keys = items.map((i) => this.key(i));
     const i = this.selKey ? keys.indexOf(this.selKey) : -1;
     this.sel = i >= 0 ? i : Math.min(this.sel, Math.max(0, items.length - 1));
-    for (const k of Object.keys(this.ov)) if (!keys.includes(k)) delete this.ov[k];
+    for (const k of Object.keys(this.ov)) { const j = keys.indexOf(k); if (j < 0 || this.ov[k].tag !== this.tag(items[j])) delete this.ov[k]; }
     cx.notify();
+  }
+
+  cleanup() {
+    if (!this.p.root) return;
+    const script = join(this.p.root, "widgets", this.p.name, "cleanup.mjs");
+    exec("node", [script], { cwd: this.p.root }).catch(() => {});
+  }
+
+  async close(cx) {
+    this.cleanup();
   }
 
   // Main's status changed: refresh soon, at most every 5 s.
@@ -66,7 +76,7 @@ export default class Widget extends View {
       const args = [join(this.p.kit, "widget.mjs"), "refresh", this.p.name];
       if (this.p.mode === "sample") args.push("--sample");
       if (this.p.main) args.push(`--main=${this.p.main}`);
-      try { await exec("node", args, { cwd: this.p.root, timeout: 240000 }); }
+      try { await exec("node", args, { cwd: this.p.root, timeout: 330000 }); }
       catch (e) { this.msg = "refresh failed: " + e; }
       this.busy = false;
       await this.load(cx);

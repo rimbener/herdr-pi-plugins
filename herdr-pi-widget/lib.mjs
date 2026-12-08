@@ -182,7 +182,7 @@ export async function judge(root, name, spec, data) {
   try {
     let lastErr;
     for (let k = 0; k < 2; k++) { // one retry on a bad reply
-      const r = await run("pi", args, { cwd: root, timeout: 180000 });
+      const r = await run("pi", args, { cwd: root, timeout: 100000 });
       if (r.code !== 0) throw new Error(`pi failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
       try { return normalize(parseItems(r.stdout), spec); } catch (e) { lastErr = e; }
     }
@@ -219,10 +219,10 @@ export function normalize(items, spec = {}) {
 }
 
 // Hash of gathered data that ignores volatile fields, to skip the model when nothing changed.
-function dataHash(data) {
+function dataHash(data, extra = "") {
   let t = data;
   try { const o = JSON.parse(data); delete o.previousItems; delete o.at; t = JSON.stringify(o); } catch {}
-  return crypto.createHash("sha1").update(t).digest("hex");
+  return crypto.createHash("sha1").update(t + "\0" + extra).digest("hex");
 }
 
 // ---------- refresh = gather + judge, writes state.json ----------
@@ -240,7 +240,9 @@ export async function refresh(root, name, { sample = false, main } = {}) {
       if (!existsSync(p)) throw new Error(`No sample saved. Run /widget sample ${name} first.`);
       data = await fs.readFile(p, "utf8");
     } else data = await gather(root, spec, main);
-    state.hash = dataHash(data);
+    // instructions, model and tuning are part of the hash: editing them forces a new judgement
+    const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8").catch(() => "");
+    state.hash = dataHash(data, JSON.stringify([instr, spec.model, spec.thinking, spec.order, spec.max_per_tag, spec.actions]));
     if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = prev.items ?? []; // nothing changed
     else state.items = await judge(root, name, spec, data);
   } catch (e) {
