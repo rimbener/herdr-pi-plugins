@@ -16,7 +16,7 @@ export default class Widget extends View {
     this.p = { name: "(check)", mode: "live", ...(props() ?? {}) };
     this.dir = join(this.p.root, "widgets", this.p.name);
     this.handle = cx.focus_handle();
-    this.state = null; this.spec = null; this.sel = 0; this.msg = ""; this.busy = false;
+    this.state = null; this.spec = null; this.sel = 0; this.ov = {}; this.msg = ""; this.busy = false;
     if (checking() || !this.p.root) return;
     cx.spawn(async (cx) => {
       this.spec = JSON.parse((await readTextFile(join(this.dir, "widget.json"))) ?? "{}");
@@ -77,6 +77,10 @@ export default class Widget extends View {
   }
 
   items() { return this.state?.items ?? []; }
+  key(it) { return String(it.id ?? it.title); }
+  // doing = open by default; the user click overrides until the tag changes
+  isOpen(it) { const o = this.ov[this.key(it)]; return o && o.tag === it.tag ? o.open : it.tag === "doing"; }
+  toggle(it) { this.ov[this.key(it)] = { tag: it.tag, open: !this.isOpen(it) }; }
   actions() { return this.spec?.actions ?? []; }
 
   // Only called from a click or key press.
@@ -90,12 +94,14 @@ export default class Widget extends View {
           await hc(["send", this.p.main, item.message]);
           this.msg = `Sent to Main: ${item.message.slice(0, 60)}`;
         } else if (action.kind === "write") {
-          if (!item.file || item.content == null) throw new Error("this item has no file change");
-          const full = item.file.startsWith("/") ? item.file : join(this.p.root, item.file);
+          const file = action.file || item.file;
+          const content = action.contentField ? item[action.contentField] : (action.content != null ? action.content : item.content);
+          if (!file || content == null) throw new Error("this item has no file change");
+          const full = file.startsWith("/") ? file : join(this.p.root, file);
           if (!full.startsWith(this.p.root + "/") || full.includes("..")) throw new Error("file is outside the project");
           const cur = await readTextFile(full);
-          await writeTextFile(full, item.content, cur);
-          this.msg = `Wrote ${item.file}`;
+          await writeTextFile(full, content, cur);
+          this.msg = `Wrote ${file}`;
         } else if (action.kind === "open") {
           const target = item.url ?? item.file;
           if (!target) throw new Error("this item has nothing to open");
@@ -112,6 +118,7 @@ export default class Widget extends View {
     if (e.key === "down" || e.key === "j") this.sel = Math.min(n - 1, this.sel + 1);
     else if (e.key === "up" || e.key === "k") this.sel = Math.max(0, this.sel - 1);
     else if (e.key === "r") return this.refresh(cx);
+    else if (e.key === "space" || e.key === " " || e.key === "e") { const it = this.items()[this.sel]; if (it) this.toggle(it); }
     else {
       const a = this.actions().find((a) => a.key === e.key) ?? (e.key === "enter" ? this.actions()[0] : null);
       if (a) this.act(a, cx);
@@ -141,14 +148,16 @@ export default class Widget extends View {
         .when(s?.status === "ok" && !items.length, (el) => el.child(div().p(8).text_color(t.dim).child("Nothing to show.")))
         .children(items.map((it, i) => { const c = this.tagColor(it.tag, t); return v_flex().id(`it-${i}`).px(8).py(5).gap(1).rounded(6).cursor_pointer().border_l(3).border_color(c)
           .when(i === this.sel, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
-          .on_click((_e, cx) => { this.sel = i; this.handle.focus(); cx.notify(); })
+          .on_click((_e, cx) => { this.sel = i; this.toggle(it); this.handle.focus(); cx.notify(); })
           .child(h_flex().gap(6).items_center()
+            .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(this.isOpen(it) ? "▾" : "▸"))
             .when(!!it.tag, (el) => el.child(div().px(5).rounded(3).border_1().border_color(c).text_size(10).text_color(c).font_semibold().child(it.tag)))
             .child(div().flex_1().min_w(0).truncate().font_medium().child(it.title)))
-          .when(!!it.detail, (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))); })))
+          .when(!!it.detail && this.isOpen(it), (el) => el.child(div().text_size(12).text_color(t.muted).child(it.detail))); })))
       .child(v_flex().flex_none().gap(6).p(10).border_t(1).border_color(t.border)
         .child(h_flex().gap(6).children(this.actions().map(button)).child(div().id("act-refresh").px(8).py(3).rounded(5).border_1().border_color(t.border).cursor_pointer().on_click((_e, cx) => this.refresh(cx)).child("Refresh (r)")))
         .child(h_flex().gap(12).text_size(11).child(div().text_color(t.dim).child("↑↓ select"))
+          .child(keyLegend({ key: "space", label: "expand" }))
           .children(this.actions().map(keyLegend))
           .child(keyLegend({ key: "r", label: this.p.mode === "sample" ? "refresh (from sample)" : "refresh" })))
         .when(!!this.msg, (el) => el.child(div().text_size(11).text_color(t.accent).child(this.msg))));
