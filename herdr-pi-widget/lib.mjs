@@ -26,7 +26,9 @@ Gather scripts get env WIDGET_MAIN (the Main terminal, e.g. t4r) and WIDGET_ROOT
 Files, per widget, in widgets/<name>/:
   widget.json       settings: source, model, thinking, actions, refresh
   instructions.md   what the model judges and writes (edit it freely)
-  sample.json       saved data, used by --sample (same data every time)
+  sample.json       saved data, used by --sample (same data every time). It is piped to the
+                    source command's stdin: a script must print stdin as is when stdin is not empty,
+                    or --sample runs live.
   state.json        last judged result (written by refresh)
 
 How it works:
@@ -218,9 +220,10 @@ export function normalize(items, spec = {}) {
   // "max_age_hours": {"done": 12} drops items that kept the same tag for longer than that.
   const age = spec.max_age_hours ?? {}, now = Date.now();
   // expired items are remembered (spec._expired) so the model cannot bring them back under a new id
-  const gone = spec._expired ?? [], norm = (x) => String(x ?? "").trim().toLowerCase();
+  // tombstones last 48 h, so a genuinely new task with the same title can return later
+  const gone = (spec._expired ?? []).filter((g) => !g.until || g.until > now), norm = (x) => String(x ?? "").trim().toLowerCase();
   out = out.filter((i) => {
-    if (age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3) { gone.push({ id: i.id, title: norm(i.title), tag: i.tag }); return false; }
+    if (age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3) { gone.push({ id: i.id, title: norm(i.title), tag: i.tag, until: now + 48 * 3600e3 }); return false; }
     return !gone.some((g) => g.tag === i.tag && (g.id === i.id || g.title === norm(i.title)));
   });
   if (spec._expired) spec._expired = gone.slice(-50);
@@ -262,7 +265,7 @@ export async function refresh(root, name, { sample = false, main } = {}) {
   } catch (e) {
     // keep the last good list; show the error next to it
     state.status = "error"; state.error = String(e.message ?? e);
-    if (prev?.mode === state.mode) { state.items = prev.items ?? []; state.hash = prev.hash ?? null; }
+    if (prev?.mode === state.mode) { state.items = prev.items ?? []; state.hash = prev.hash ?? null; state.expired = prev.expired ?? []; }
   }
   await writeJson(file, state);
   return state;
