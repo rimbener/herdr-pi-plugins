@@ -217,7 +217,13 @@ export function normalize(items, spec = {}) {
   }
   // "max_age_hours": {"done": 12} drops items that kept the same tag for longer than that.
   const age = spec.max_age_hours ?? {}, now = Date.now();
-  out = out.filter((i) => !(age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3));
+  // expired items are remembered (spec._expired) so the model cannot bring them back under a new id
+  const gone = spec._expired ?? [], norm = (x) => String(x ?? "").trim().toLowerCase();
+  out = out.filter((i) => {
+    if (age[i.tag] != null && i.since && now - Date.parse(i.since) > age[i.tag] * 3600e3) { gone.push({ id: i.id, title: norm(i.title), tag: i.tag }); return false; }
+    return !gone.some((g) => g.tag === i.tag && (g.id === i.id || g.title === norm(i.title)));
+  });
+  if (spec._expired) spec._expired = gone.slice(-50);
   const cap = spec.max_per_tag ?? {};
   const count = {};
   return out.filter((i) => (count[i.tag] = (count[i.tag] ?? 0) + 1) <= (cap[i.tag] ?? Infinity));
@@ -248,9 +254,11 @@ export async function refresh(root, name, { sample = false, main } = {}) {
     // instructions, model and tuning are part of the hash: editing them forces a new judgement
     const instr = await fs.readFile(path.join(dir, "instructions.md"), "utf8").catch(() => "");
     state.hash = dataHash(data, JSON.stringify([instr, spec.model, spec.thinking, spec.order, spec.max_per_tag, spec.actions]));
-    const sp = { ...spec, _prev: prev?.items ?? [] };
+    const same = prev?.mode === state.mode;
+    const sp = { ...spec, _prev: same ? prev?.items ?? [] : [], _expired: same ? [...(prev?.expired ?? [])] : [] };
     if (prev?.status === "ok" && prev.mode === state.mode && prev.hash === state.hash) state.items = normalize(prev.items ?? [], sp); // nothing changed; age rules still apply
     else state.items = await judge(root, name, sp, data);
+    state.expired = sp._expired;
   } catch (e) {
     // keep the last good list; show the error next to it
     state.status = "error"; state.error = String(e.message ?? e);
